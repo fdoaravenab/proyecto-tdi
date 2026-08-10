@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PC - Simulador Hospital 3D Realista</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #e0e5ec; font-family: sans-serif; }
+        #ui-panel { position: absolute; top: 15px; left: 15px; background: rgba(255,255,255,0.95); padding: 15px; border-radius: 8px; z-index: 10; box-shadow: 0 4px 8px rgba(0,0,0,0.2); }
+        #ui-panel h3 { margin-top: 0; color: #2c3e50; }
+        #ui-panel p { margin-bottom: 5px; font-size: 14px; }
+
+        #totem-menu { display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: white; padding: 25px; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); z-index: 20; text-align: center; width: 300px;}
+        .btn { display: block; width: 100%; margin: 10px 0; padding: 12px; border: none; border-radius: 5px; color: white; cursor: pointer; font-weight: bold; font-size: 14px;}
+        #btn-ciego { background: #e74c3c; } #btn-silla { background: #3498db; } #btn-muleta { background: #f39c12; } #btn-sano { background: #2ecc71; }
+
+        #btn-elevator { display: none; position: absolute; bottom: 40px; left: 50%; transform: translateX(-50%); background-color: #f1c40f; color: #333; border: none; padding: 15px 30px; font-size: 16px; font-weight: bold; border-radius: 30px; cursor: pointer; z-index: 20; box-shadow: 0 6px 12px rgba(0,0,0,0.3);}
+
+        #instructions { position: absolute; bottom: 10px; left: 15px; font-weight: bold; font-size: 14px; color: #333; background: rgba(255,255,255,0.7); padding: 5px; border-radius: 5px;}
+        #crosshair { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: rgba(255,255,255,0.5); font-size: 20px; pointer-events: none; z-index: 15; }
+        #legend { position: absolute; top: 15px; right: 15px; background: rgba(255,255,255,0.95); padding: 12px 15px; border-radius: 8px; z-index: 10; box-shadow: 0 4px 8px rgba(0,0,0,0.2); font-size: 13px; }
+        #legend .row { display: flex; align-items: center; margin: 4px 0; }
+        #legend .swatch { width: 14px; height: 14px; border-radius: 3px; margin-right: 8px; display: inline-block; }
+    </style>
+</head>
+<body>
+    <div id="ui-panel">
+        <h3>💻 Simulador PC Realista</h3>
+        <p>🚶 Moverse: <b>W A S D</b></p>
+        <p>👀 Mirar: <b>Flechas (← ↑ → ↓)</b></p>
+        <p>🖱️ Interactuar: <b>Tecla E</b></p>
+        <p>⬆️ Saltar: <b>Barra espaciadora</b></p>
+        <p id="status-mobile" style="color: #e74c3c; font-weight: bold; margin-top: 10px;">Esperando ruta...</p>
+    </div>
+
+    <div id="legend">
+        <b>Rutas</b>
+        <div class="row"><span class="swatch" style="background:#2ecc71"></span>Sin discapacidad</div>
+        <div class="row"><span class="swatch" style="background:#3498db"></span>Silla de ruedas</div>
+        <div class="row"><span class="swatch" style="background:#e74c3c"></span>Discapacidad visual</div>
+        <div class="row"><span class="swatch" style="background:#f39c12"></span>Movilidad reducida</div>
+    </div>
+
+    <div id="totem-menu">
+        <h2>Tótem de Configuración</h2>
+        <p>Asigna la ruta al dispositivo móvil (GPS):</p>
+        <button id="btn-ciego" class="btn" onclick="asignarRuta('Discapacidad Visual', '#e74c3c')">Ruta Ciegos (Usa Ascensor)</button>
+        <button id="btn-silla" class="btn" onclick="asignarRuta('Silla de Ruedas', '#3498db')">Ruta Silla de Ruedas</button>
+        <button id="btn-muleta" class="btn" onclick="asignarRuta('Movilidad Reducida', '#f39c12')">Ruta Movilidad Reducida</button>
+        <button id="btn-sano" class="btn" onclick="asignarRuta('Sin Discapacidad', '#2ecc71')">Ruta Sin Discapacidad (Escaleras)</button>
+        <button class="btn" style="background: #7f8c8d" onclick="cerrarTotem()">Cancelar</button>
+    </div>
+
+    <button id="btn-elevator" onclick="activarAscensor()">🛗 Llamar / Usar Ascensor</button>
+
+    <div id="crosshair">+</div>
+    <div id="instructions">Acércate al Tótem (Amarillo) y presiona 'E'</div>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <script>
+        const socket = io();
+
+        // 1. ESCENA BÁSICA
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color('#f0f4f8');
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        document.body.appendChild(renderer.domElement);
+
+        scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.5);
+        dirLight.position.set(20, 50, 20);
+        dirLight.castShadow = true;
+        scene.add(dirLight);
+
+        // Arreglos de Físicas
+        const superficiesCaminables = [];
+        const paredesColisionables = [];
+
+        // 2. CONSTRUCCIÓN DEL HOSPITAL (Diseño con pasillos)
+
+        // Piso 1 y Piso 2
+        const floor1 = new THREE.Mesh(new THREE.PlaneGeometry(100, 100), new THREE.MeshStandardMaterial({ color: '#dcdde1' }));
+        floor1.rotation.x = -Math.PI / 2;
+        scene.add(floor1);
+        superficiesCaminables.push(floor1);
+
+        // Piso 2 construido con 3 segmentos en vez de un solo plano sólido, para dejar un
+        // HUECO de escalera real justo encima de los escalones (x: [-13,-7], z: [0,-12.6]).
+        // Así se ve la abertura por donde se sube, en vez de un techo sólido tapando la escalera.
+        function crearSegmentoPiso2(cx, cz, w, d) {
+            const seg = new THREE.Mesh(new THREE.PlaneGeometry(w, d), new THREE.MeshStandardMaterial({ color: '#c8d6e5' }));
+            seg.rotation.x = -Math.PI / 2;
+            seg.position.set(cx, 6, cz);
+            scene.add(seg);
+            superficiesCaminables.push(seg);
+            return seg;
+        }
+        crearSegmentoPiso2(-31.5, -25, 37, 50);   // segmento izquierdo (deja libre x < -13, hueco de escalera)
+        // Segmento derecho partido en 3 piezas para dejar también un HUECO DE ASCENSOR real
+        // (x: [7.2,12.8], z: [-4.8,0], sobre la cabina que mide 5x5 centrada en x=10,z=-2).
+        // Sin este hueco, el piso 2 quedaba sólido justo ahí: al bajar en el ascensor el
+        // jugador se quedaba "pegado" a ese piso fijo en vez de acompañar a la cabina.
+        crearSegmentoPiso2(0.1, -25, 14.2, 50);     // derecho, tramo izquierdo del hueco (x: -7..7.2)
+        crearSegmentoPiso2(31.4, -25, 37.2, 50);    // derecho, tramo derecho del hueco (x: 12.8..50)
+        crearSegmentoPiso2(10, -27.4, 5.6, 45.2);   // derecho, cierre trasero del hueco (z <= -4.8)
+        crearSegmentoPiso2(-10, -31.3, 6, 37.4);  // cierre trasero del hueco, justo donde termina la escalera (z <= -12.6)
+
+        // Función para crear paredes lógicas
+        function crearPared(x, z, width, depth, height=4, color='#bdc3c7', piso=0) {
+            const wall = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), new THREE.MeshStandardMaterial({ color: color }));
+            wall.position.set(x, (height/2) + piso, z);
+            scene.add(wall);
+            paredesColisionables.push(wall);
+        }
+
+        // Pasillo de entrada (Piso 1) - acortado para poder girar hacia escaleras/ascensor sin
+        // tener que caminar todo el largo original
+        crearPared(-6, 19, 2, 12); // Pared Izquierda
+        crearPared(6, 19, 2, 12);  // Pared Derecha
+
+        // Tótem pegado a la pared derecha del pasillo de entrada (x positivo = "derecha",
+        // igual que la Pared Derecha de arriba), a la altura del spawn, para que se vea
+        // apenas empieza la simulación sin tener que caminar ni girar.
+        const totem = new THREE.Mesh(new THREE.BoxGeometry(2, 4, 2), new THREE.MeshStandardMaterial({ color: '#f1c40f' }));
+        totem.position.set(3.5, 2, 18);
+        scene.add(totem);
+        paredesColisionables.push(totem); // No puedes atravesar el tótem
+
+        // Monito decorativo de personal de asistencia, parado al lado del tótem
+        function crearPersonalAsistencia(x, z) {
+            const grupo = new THREE.Group();
+            const cuerpo = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.32, 1.1, 12), new THREE.MeshStandardMaterial({ color: '#00b894' }));
+            cuerpo.position.y = 0.55;
+            grupo.add(cuerpo);
+            const cabeza = new THREE.Mesh(new THREE.SphereGeometry(0.26, 16, 16), new THREE.MeshStandardMaterial({ color: '#f0c9a0' }));
+            cabeza.position.y = 1.35;
+            grupo.add(cabeza);
+            // Cofia/gorro blanco de personal de asistencia
+            const gorro = new THREE.Mesh(new THREE.SphereGeometry(0.27, 16, 16, 0, Math.PI * 2, 0, Math.PI / 2), new THREE.MeshStandardMaterial({ color: '#ffffff' }));
+            gorro.position.y = 1.42;
+            grupo.add(gorro);
+            // Brazo levantado, como saludando/indicando
+            const brazo = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.6, 8), new THREE.MeshStandardMaterial({ color: '#00b894' }));
+            brazo.position.set(0.38, 1.0, 0);
+            brazo.rotation.z = -Math.PI / 3;
+            grupo.add(brazo);
+            grupo.position.set(x, 0, z);
+            scene.add(grupo); // decorativo, sin colisión, así no estorba el paso
+            return grupo;
+        }
+        crearPersonalAsistencia(3.5, 21); // al lado del tótem, mismo lado de la pared derecha
+
+        // Habitaciones decorativas para darle forma de pasillos
+        // (movidas más hacia afuera: antes se metían dentro del área de la escalera
+        // y del ascensor, así que a veces bloqueaban el paso o el jugador quedaba atascado)
+        crearPared(-26, -5, 20, 10, 4, '#a29bfe'); // Farmacia (antes en x=-20, chocaba con la escalera en x=[-13,-7])
+        crearPared(26, -5, 20, 10, 4, '#55efc4');  // Laboratorio (antes en x=20, chocaba con el ascensor en x=[7.6,12.4])
+
+        // Box de Llegada en el Piso 2 - construido con paredes individuales dejando una
+        // PUERTA sin colisión al frente para poder entrar de verdad y disparar la llegada.
+        // Centro del box: (0, 8, -35) | ancho 12 (x: -6..6) | profundidad 10 (z: -30..-40)
+        function crearParedBox(x, z, w, d) {
+            const wall = new THREE.Mesh(new THREE.BoxGeometry(w, 4, d), new THREE.MeshStandardMaterial({ color: '#dfe6e9', transparent: true, opacity: 0.7 }));
+            wall.position.set(x, 8, z);
+            scene.add(wall);
+            paredesColisionables.push(wall);
+            return wall;
+        }
+        crearParedBox(0, -40, 12, 0.3);     // pared trasera
+        crearParedBox(-6, -35, 0.3, 10);    // pared izquierda
+        crearParedBox(6, -35, 0.3, 10);     // pared derecha
+        // Pared frontal (z=-30) con hueco central de 4 unidades = la puerta (sin colisión)
+        crearParedBox(-4, -30, 4, 0.3);     // frente, tramo izquierdo
+        crearParedBox(4, -30, 4, 0.3);      // frente, tramo derecho
+        // Marco visual de la puerta (decorativo, sin colisión)
+        const marcoPuerta = new THREE.Mesh(new THREE.BoxGeometry(4, 0.3, 0.3), new THREE.MeshStandardMaterial({ color: '#95a5a6' }));
+        marcoPuerta.position.set(0, 9.85, -30);
+        scene.add(marcoPuerta);
+
+        // 3. ASCENSOR Y ESCALERAS
+
+        // Escaleras (Izquierda)
+        const stepCount = 12;
+        const stepHeight = 6 / stepCount;
+        const stepDepth = 1.2;
+        for(let i=0; i<stepCount; i++) {
+            const step = new THREE.Mesh(new THREE.BoxGeometry(6, stepHeight, stepDepth), new THREE.MeshStandardMaterial({color: '#a4b0be'}));
+            step.position.set(-10, (stepHeight/2) + (i * stepHeight), 0 - (i * stepDepth));
+            scene.add(step);
+            superficiesCaminables.push(step);
+        }
+        // Barandas de la escalera (referencia visual + evitan caerse por los lados)
+        function crearBaranda(xOffset) {
+            const rail = new THREE.Mesh(new THREE.BoxGeometry(0.15, 1, stepCount * stepDepth + 1), new THREE.MeshStandardMaterial({ color: '#7f8c8d' }));
+            rail.position.set(-10 + xOffset, 3.2, -(stepCount * stepDepth) / 2 + 0.6);
+            // (sin el signo negativo: así la baranda sube en la misma dirección que los escalones,
+            // antes quedaba invertida y "bajaba" donde en realidad subían las escaleras)
+            rail.rotation.x = Math.atan2(6, stepCount * stepDepth);
+            scene.add(rail);
+            paredesColisionables.push(rail);
+        }
+        crearBaranda(-3.1);
+        crearBaranda(3.1);
+
+        // Ascensor (Derecha)
+        const elevatorGroup = new THREE.Group();
+        elevatorGroup.position.set(10, 0, -2);
+        scene.add(elevatorGroup);
+
+        const elevCabina = new THREE.Mesh(new THREE.BoxGeometry(5, 8, 5), new THREE.MeshStandardMaterial({ color: '#74b9ff', transparent: true, opacity: 0.3 }));
+        elevCabina.position.y = 4;
+        elevatorGroup.add(elevCabina);
+
+        // Paredes traseras/laterales de la cabina (deja el frente -z abierto para entrar/salir)
+        function crearParedCabina(x, z, w, d) {
+            const wall = new THREE.Mesh(new THREE.BoxGeometry(w, 8, d), new THREE.MeshStandardMaterial({ color: '#5f9ee8', transparent: true, opacity: 0.35 }));
+            wall.position.set(x, 4, z);
+            elevatorGroup.add(wall);
+            paredesColisionables.push(wall);
+        }
+        // El ascensor debe poder usarse en ambos sentidos (entrar por el pasillo para subir,
+        // y salir por el otro lado hacia el piso 2, o viceversa al bajar). Por eso ya NO se
+        // pone pared en ningún lado de entrada/salida (eje Z): solo quedan las paredes
+        // laterales (eje X) para dar la sensación de cabina. Antes había una pared "trasera"
+        // que cerraba un lado y por eso a veces no te dejaba bajar/salir (chocabas con el vidrio).
+        crearParedCabina(-2.4, 0, 0.2, 5);  // pared izquierda
+        crearParedCabina(2.4, 0, 0.2, 5);   // pared derecha
+
+        // Piso de la cabina bien fino y a ras del piso 1 (top ~0.1) para no tener que saltar al subirse
+        const elevPiso = new THREE.Mesh(new THREE.BoxGeometry(4.8, 0.1, 4.8), new THREE.MeshStandardMaterial({ color: '#f39c12' }));
+        elevPiso.position.y = 0.05;
+        elevatorGroup.add(elevPiso);
+        superficiesCaminables.push(elevPiso); // ¡Piso móvil añadido a físicas!
+
+        // 4. RUTAS VISUALES (tubos 3D en el suelo, una por tipo de paciente)
+        // Las rutas se crean OCULTAS: solo se muestra la seleccionada en el tótem.
+        const rutas = {}; // nombre -> { mesh, puntosMuestreados }
+
+        function crearRuta(puntos, color, nombre) {
+            const vectores = puntos.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+            const curva = new THREE.CatmullRomCurve3(vectores);
+            const geometry = new THREE.TubeGeometry(curva, vectores.length * 10, 0.12, 8, false);
+            const material = new THREE.MeshStandardMaterial({ color: color, emissive: color, emissiveIntensity: 0.35 });
+            const tubo = new THREE.Mesh(geometry, material);
+            tubo.name = nombre;
+            tubo.visible = false; // oculta hasta que se seleccione en el tótem
+            scene.add(tubo);
+            rutas[nombre] = { mesh: tubo, puntosMuestreados: curva.getSpacedPoints(60) };
+        }
+
+        const Y1 = 0.05; // altura sobre piso 1
+        const Y2 = 6.05; // altura sobre piso 2
+
+        // Ruta "Sin Discapacidad" (verde) - sube por las escaleras
+        crearRuta([
+            [0, Y1, 20], [0, Y1, 6], [-10, Y1, 4], [-10, Y1, -1],
+            [-10, 2.5, -7], [-10, 5.2, -13], [-10, Y2, -15],
+            [-5, Y2, -22], [0, Y2, -30]
+        ], 0x2ecc71, 'Sin Discapacidad');
+
+        // Ruta "Silla de Ruedas" (azul) - por el ascensor, camino central
+        crearRuta([
+            [0, Y1, 20], [0, Y1, 6], [10, Y1, 4], [10, Y1, -1],
+            [10, Y2, -1], [5, Y2, -20], [0, Y2, -30]
+        ], 0x3498db, 'Silla de Ruedas');
+
+        // Ruta "Discapacidad Visual" (roja) - por el ascensor, pegada a la pared/baranda
+        crearRuta([
+            [0, Y1, 20], [1, Y1, 6], [8.4, Y1, 4], [8.4, Y1, -1],
+            [8.4, Y2, -1], [4, Y2, -20], [1, Y2, -30]
+        ], 0xe74c3c, 'Discapacidad Visual');
+
+        // Ruta "Movilidad Reducida" (naranja) - por el ascensor, ligeramente distinta
+        crearRuta([
+            [0, Y1, 20], [-1, Y1, 6], [11.6, Y1, 4], [11.6, Y1, -1],
+            [11.6, Y2, -1], [6, Y2, -20], [-1, Y2, -30]
+        ], 0xf39c12, 'Movilidad Reducida');
+
+        let rutaActivaNombre = null; // nombre de la ruta actualmente asignada
+
+        // 5. JUGADOR, PERSONAJE VISIBLE, CÁMARA 3RA PERSONA Y CONTROLES
+        const player = new THREE.Group();
+        scene.add(player);
+        player.position.set(0, 0, 20); // Spawn Point
+
+        // Cuerpo visible del personaje (para que la cámara en 3ra persona tenga algo que seguir)
+        const playerMesh = new THREE.Group();
+        const cuerpo = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 1.2, 12), new THREE.MeshStandardMaterial({ color: '#34495e' }));
+        cuerpo.position.y = 0.6;
+        playerMesh.add(cuerpo);
+        const cabeza = new THREE.Mesh(new THREE.SphereGeometry(0.28, 16, 16), new THREE.MeshStandardMaterial({ color: '#f0c9a0' }));
+        cabeza.position.y = 1.45;
+        playerMesh.add(cabeza);
+        player.add(playerMesh);
+
+        // Pivote para rotar la cámara (pitch) sin rotar el cuerpo del jugador
+        const cameraPivot = new THREE.Group();
+        cameraPivot.position.set(0, 1.6, 0); // Altura de referencia
+        player.add(cameraPivot);
+
+        // Cámara en 3ra persona: hija del pivote, desplazada hacia atrás y arriba
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+        camera.position.set(0, 1.4, 6); // detrás (eje +z local) y elevada
+        cameraPivot.add(camera);
+
+        const keys = { w: false, a: false, s: false, d: false, ArrowUp: false, ArrowDown: false, ArrowLeft: false, ArrowRight: false, e: false };
+        let saltoSolicitado = false; // se consume una sola vez por pulsación (sin salto en cadena)
+
+        document.addEventListener('keydown', (e) => {
+            if (keys.hasOwnProperty(e.key)) keys[e.key] = true;
+
+            // Interactuar (Tecla E)
+            if (e.key === 'e') {
+                if (player.position.distanceTo(totem.position) < 4) {
+                    document.getElementById('totem-menu').style.display = 'block';
+                }
+            }
+
+            // Saltar (Barra espaciadora) - evita que la página haga scroll y evita repetición al mantener presionada
+            if (e.code === 'Space') {
+                e.preventDefault();
+                if (!e.repeat) saltoSolicitado = true;
+            }
+        });
+        document.addEventListener('keyup', (e) => {
+            if (keys.hasOwnProperty(e.key)) keys[e.key] = false;
+        });
+
+        // 6. FÍSICAS DE COLISIÓN Y GRAVEDAD (con soporte real de techo/suelo)
+        const raycasterGravity = new THREE.Raycaster();
+        const raycasterWalls = new THREE.Raycaster();
+        let ultimoChoque = 0; // Para no spamear vibraciones al celular
+
+        const GRAVEDAD = -0.02;
+        const MAX_ESCALON = 0.65; // diferencia de altura máxima que se "sube" instantáneamente (escalones)
+        const FUERZA_SALTO = 0.34;
+        let velocidadY = 0;
+        let enSuelo = true;
+
+        function aplicarFisicas() {
+            // A. Rotación con Flechas
+            if (keys.ArrowLeft) player.rotation.y += 0.04;
+            if (keys.ArrowRight) player.rotation.y -= 0.04;
+            if (keys.ArrowUp) cameraPivot.rotation.x = Math.min(cameraPivot.rotation.x + 0.03, Math.PI/4);
+            if (keys.ArrowDown) cameraPivot.rotation.x = Math.max(cameraPivot.rotation.x - 0.03, -Math.PI/4);
+
+            // B. Movimiento WASD
+            const speed = 0.2;
+            const moveDir = new THREE.Vector3(0, 0, 0);
+            if (keys.w) moveDir.z -= 1;
+            if (keys.s) moveDir.z += 1;
+            if (keys.a) moveDir.x -= 1;
+            if (keys.d) moveDir.x += 1;
+
+            if (moveDir.lengthSq() > 0) {
+                moveDir.normalize();
+
+                // Convertir dirección local (hacia donde miro) a dirección global para el raycaster
+                const worldDir = moveDir.clone().applyQuaternion(player.quaternion);
+
+                // Disparar rayo desde el centro del cuerpo hacia la dirección donde voy a caminar
+                raycasterWalls.set(new THREE.Vector3(player.position.x, player.position.y + 1, player.position.z), worldDir);
+                const hitsPared = raycasterWalls.intersectObjects(paredesColisionables);
+
+                // Colisión detectada: mientras se siga empujando contra la pared, se reenvía
+                // seguido (cada ~450ms) para que la vibración se sienta "continua"; en cuanto
+                // se sueltan las teclas de movimiento, este bloque deja de ejecutarse y para.
+                if (hitsPared.length > 0 && hitsPared[0].distance < 0.8) {
+                    if (Date.now() - ultimoChoque > 450) {
+                        socket.emit('gps_event', { type: 'alerta', accion: 'desvio', mensaje: '¡Cuidado! Te desviaste (Choque)' });
+                        ultimoChoque = Date.now();
+                    }
+                } else {
+                    // Si no hay pared, avanzo (translateX/Z mueve en los ejes locales)
+                    player.translateX(moveDir.x * speed);
+                    player.translateZ(moveDir.z * speed);
+                    // Rotar el mesh visible del personaje hacia la dirección de movimiento
+                    const anguloObjetivo = Math.atan2(moveDir.x, moveDir.z) + Math.PI;
+                    playerMesh.rotation.y = anguloObjetivo;
+                }
+            }
+
+            // C. Salto: solo funciona si el jugador está apoyado en el suelo
+            if (saltoSolicitado) {
+                if (enSuelo) {
+                    velocidadY = FUERZA_SALTO;
+                    enSuelo = false;
+                }
+                saltoSolicitado = false;
+            }
+
+            // D. Suelo / Techo: el rayo parte cerca de los pies del jugador (no desde muy arriba),
+            // así solo detecta la superficie realmente debajo de él y no "teletransporta" al
+            // chocar contra el piso 2 cuando camina por debajo.
+            const origenRayo = new THREE.Vector3(player.position.x, player.position.y + 1.0, player.position.z);
+            raycasterGravity.set(origenRayo, new THREE.Vector3(0, -1, 0));
+            const hitsSuelo = raycasterGravity.intersectObjects(superficiesCaminables);
+
+            let sueloY = null;
+            if (hitsSuelo.length > 0) {
+                sueloY = hitsSuelo[0].point.y;
+            }
+
+            // Mientras se está subiendo (velocidadY > 0, p.ej. tras saltar) no se hace snap
+            // instantáneo al suelo, para que el salto realmente se sienta en el aire.
+            if (velocidadY <= 0 && sueloY !== null && Math.abs(sueloY - player.position.y) <= MAX_ESCALON) {
+                // Suficientemente cerca: caminar/subir escalones de forma suave e instantánea
+                player.position.y = sueloY;
+                velocidadY = 0;
+                enSuelo = true;
+            } else {
+                // En el aire (saltando o cayendo): aplicar gravedad real
+                velocidadY += GRAVEDAD;
+                player.position.y += velocidadY;
+                enSuelo = false;
+
+                // No dejar caer al jugador por debajo de una superficie válida detectada
+                if (sueloY !== null && player.position.y < sueloY) {
+                    player.position.y = sueloY;
+                    velocidadY = 0;
+                    enSuelo = true;
+                }
+                // Piso de seguridad absoluto (evita caer al vacío infinito)
+                if (player.position.y < 0) {
+                    player.position.y = 0;
+                    velocidadY = 0;
+                    enSuelo = true;
+                }
+            }
+        }
+
+        // 7. LÓGICA DEL ASCENSOR
+        let elevadorPiso = 1;
+        let elevadorMoviendose = false;
+        const btnElevator = document.getElementById('btn-elevator');
+
+        function gestionarAscensor() {
+            const dist = Math.hypot(player.position.x - elevatorGroup.position.x, player.position.z - elevatorGroup.position.z);
+            if (dist < 3.5 && !elevadorMoviendose) {
+                btnElevator.style.display = 'block';
+                btnElevator.innerText = elevadorPiso === 1 ? "🛗 Subir al Piso 2" : "🛗 Bajar al Piso 1";
+            } else {
+                btnElevator.style.display = 'none';
+            }
+        }
+
+        window.activarAscensor = function() {
+            elevadorMoviendose = true;
+            btnElevator.style.display = 'none';
+            const destinoY = elevadorPiso === 1 ? 6 : 0;
+
+            const intervalo = setInterval(() => {
+                const step = elevadorPiso === 1 ? 0.04 : -0.04;
+                elevatorGroup.position.y += step;
+
+                if (Math.abs(elevatorGroup.position.y - destinoY) < 0.1) {
+                    elevatorGroup.position.y = destinoY;
+                    elevadorPiso = elevadorPiso === 1 ? 2 : 1;
+                    elevadorMoviendose = false;
+                    clearInterval(intervalo);
+                }
+            }, 16);
+        };
+
+        // 8. SENSORES INVISIBLES (ZONAS GPS)
+        // Cada sensor puede tener un filtro "rutas": si está presente, solo se dispara
+        // cuando la ruta activa es una de esas (así "usa el ascensor" no aparece si vas
+        // por las escaleras, y viceversa).
+        // El sensor de llegada está DENTRO del box (se cruza la puerta en z=-30 para llegar a él),
+        // así que solo se dispara si realmente se entró caminando por la puerta.
+        const sensores = [
+            { tipo: 'doblar_izquierda', pos: new THREE.Vector3(-10, 0, 4), radio: 2, disparado: false, msj: 'Dobla a la izquierda hacia las escaleras', rutas: ['Sin Discapacidad'] },
+            { tipo: 'subir_escaleras', pos: new THREE.Vector3(-10, 0, -1), radio: 2, disparado: false, msj: 'Sube las escaleras', rutas: ['Sin Discapacidad'] },
+            { tipo: 'doblar_derecha', pos: new THREE.Vector3(10, 0, 4), radio: 2, disparado: false, msj: 'Dobla a la derecha hacia el ascensor', rutas: ['Silla de Ruedas', 'Discapacidad Visual', 'Movilidad Reducida'] },
+            { tipo: 'usar_ascensor', pos: new THREE.Vector3(10, 0, -2), radio: 2, disparado: false, msj: 'Usa el ascensor', rutas: ['Silla de Ruedas', 'Discapacidad Visual', 'Movilidad Reducida'] }
+        ];
+        // El aviso de "llegada" ya NO es parte de este sistema de sensores por distancia: ahora es
+        // una función aparte (verificarLlegadaBox, más abajo) que chequea directamente si el jugador
+        // está DENTRO del box por coordenadas, así no depende de la ruta ni de un radio de distancia
+        // que podía quedar corto justo cuando el jugador se paraba a un paso de la puerta.
+
+        // Llegada al box: se declara acá arriba porque resetearSensores() también la usa.
+        let llegoAlBox = false;
+
+        function resetearSensores() {
+            sensores.forEach(s => s.disparado = false);
+            ultimoTipoGuia = null; // fuerza a que la guía continua se reevalúe desde cero
+            llegoAlBox = false;    // permite volver a probar la llegada con la ruta nueva
+        }
+
+        // LLEGADA AL BOX: chequeo directo por coordenadas (no por distancia a un punto ni por
+        // sensor de ruta), para que sea imposible que quede "corto" y no se dispare. Se considera
+        // "adentro" con un margen generoso alrededor del box real (x:[-6,6] z:[-30,-40] y=6).
+        function verificarLlegadaBox() {
+            const dentro = player.position.x > -5.7 && player.position.x < 5.7 &&
+                           player.position.z < -28.5 && player.position.z > -40.5 &&
+                           player.position.y > 5.3;
+            if (dentro && !llegoAlBox) {
+                llegoAlBox = true;
+                socket.emit('gps_event', { type: 'alerta', accion: 'llegada', mensaje: '¡Has llegado al Box!' });
+            } else if (!dentro && llegoAlBox) {
+                llegoAlBox = false; // si sale y vuelve a entrar, se puede volver a avisar
+            }
+        }
+
+        // 9. FUNCIONES DE RED
+        function asignarRuta(nombre, colorHex) {
+            // Oculta todas las rutas y muestra solo la seleccionada
+            Object.values(rutas).forEach(r => r.mesh.visible = false);
+            if (rutas[nombre]) rutas[nombre].mesh.visible = true;
+            rutaActivaNombre = nombre;
+            resetearSensores(); // permite repetir la prueba con la nueva ruta desde cero
+
+            socket.emit('gps_event', { type: 'ruta', nombre, colorHex });
+            document.getElementById('status-mobile').innerText = "Ruta Asignada: " + nombre;
+            document.getElementById('status-mobile').style.color = colorHex;
+            cerrarTotem();
+        }
+        function cerrarTotem() { document.getElementById('totem-menu').style.display = 'none'; }
+
+        function verificarSensores() {
+            sensores.forEach(sensor => {
+                if (sensor.rutas && !sensor.rutas.includes(rutaActivaNombre)) return; // no aplica a esta ruta
+                if (!sensor.disparado && player.position.distanceTo(sensor.pos) < sensor.radio) {
+                    sensor.disparado = true; // No disparar dos veces
+                    socket.emit('gps_event', { type: 'alerta', accion: sensor.tipo, mensaje: sensor.msj });
+                }
+            });
+        }
+
+        // GUÍA CONTINUA DE DIRECCIÓN: en cada frame se calcula, según la posición y hacia
+        // dónde mira el jugador respecto al tubo de color de la ruta elegida, si hay que ir
+        // recto, doblar a la izquierda/derecha, o si el jugador se pasó y debe volver hacia
+        // atrás. Solo se avisa al celular (sin vibrar, únicamente cambia la flecha) cuando el
+        // resultado CAMBIA, para no saturar la conexión.
+        const LOOKAHEAD_PASOS = 5;      // cuántos puntos muestreados hacia adelante se mira
+        const UMBRAL_RECTO = 0.35;      // ~20°: dentro de este ángulo se considera "seguir derecho"
+        const UMBRAL_ATRAS = 2.6;       // ~150°: más allá de este ángulo, el objetivo está detrás
+
+        function calcularGuiaRuta() {
+            if (!rutaActivaNombre || !rutas[rutaActivaNombre]) return null;
+            const puntos = rutas[rutaActivaNombre].puntosMuestreados;
+
+            // Punto de la ruta más cercano al jugador
+            let idxCercano = 0, distMin = Infinity;
+            for (let i = 0; i < puntos.length; i++) {
+                const d = player.position.distanceTo(puntos[i]);
+                if (d < distMin) { distMin = d; idxCercano = i; }
+            }
+            const idxObjetivo = Math.min(idxCercano + LOOKAHEAD_PASOS, puntos.length - 1);
+            const objetivo = puntos[idxObjetivo];
+
+            const haciaObjetivo = new THREE.Vector3(objetivo.x - player.position.x, 0, objetivo.z - player.position.z);
+            if (haciaObjetivo.lengthSq() < 0.05) return 'recto'; // ya casi encima del punto, evita saltos
+
+            // Vector hacia donde mira el jugador (adelante = -Z local, igual que W)
+            const frente = new THREE.Vector3(0, 0, -1).applyQuaternion(player.quaternion);
+
+            const fx = frente.x, fz = frente.z;
+            const tx = haciaObjetivo.x, tz = haciaObjetivo.z;
+            const cross = fx * tz - fz * tx;
+            const dot = fx * tx + fz * tz;
+            const theta = -Math.atan2(cross, dot); // + = hay que girar a la izquierda, - = a la derecha
+
+            if (Math.abs(theta) >= UMBRAL_ATRAS) return 'retroceder';
+            if (Math.abs(theta) <= UMBRAL_RECTO) return 'recto';
+            return theta > 0 ? 'izquierda' : 'derecha';
+        }
+
+        let ultimoTipoGuia = null;
+        function verificarGuiaContinua() {
+            // Si ya se llegó al box, no seguir recalculando/emitiendo dirección: el jugador
+            // suele girar la cámara mientras está parado adentro, y eso cambiaba el ángulo
+            // calculado y mandaba "direccion" (recto/izq/der/retroceder) que pisaba el mensaje
+            // de llegada en el celular apenas aparecía. Se reactiva solo al asignar una ruta
+            // nueva (resetearSensores pone llegoAlBox=false) o si el jugador sale del box
+            // (verificarLlegadaBox también lo pone en false al salir).
+            if (llegoAlBox) return;
+
+            const tipo = calcularGuiaRuta();
+            if (tipo === null) { ultimoTipoGuia = null; return; }
+            if (tipo !== ultimoTipoGuia) {
+                ultimoTipoGuia = tipo;
+                socket.emit('gps_event', { type: 'direccion', accion: tipo });
+            }
+        }
+
+        // 10. RENDER LOOP
+        function animate() {
+            requestAnimationFrame(animate);
+            aplicarFisicas();
+            gestionarAscensor();
+            verificarSensores();
+            verificarGuiaContinua();
+            verificarLlegadaBox();
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Dispositivo GPS - Móvil</title>
+    <style>
+        html, body { margin: 0; overflow: hidden; background-color: #2c3e50; font-family: sans-serif; transition: background-color 0.5s; width: 100%; height: 100%; }
+        #ui-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: space-between; pointer-events: none; }
+        #header { padding: 20px; text-align: center; color: white; font-size: 24px; font-weight: bold; text-shadow: 2px 2px 4px rgba(0,0,0,0.5); }
+        #arrow-container { flex-grow: 1; display: flex; justify-content: center; align-items: center; }
+        #arrow { font-size: 120px; transform: rotate(0deg); transition: transform 0.3s, color 0.3s; color: white; text-shadow: 0 4px 10px rgba(0,0,0,0.5); }
+        #status { padding: 20px; text-align: center; color: white; font-size: 18px; font-weight: bold; background: rgba(0,0,0,0.5); transition: background-color 0.3s; }
+        #status.alerta { background: rgba(231, 76, 60, 0.85); }
+
+        #start-overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.75); color: white; z-index: 50;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            text-align: center; font-size: 18px; padding: 20px; box-sizing: border-box;
+        }
+        #start-overlay button {
+            margin-top: 16px; padding: 14px 28px; font-size: 16px; font-weight: bold;
+            border: none; border-radius: 30px; background: #2ecc71; color: white;
+        }
+
+        /* Truco CSS para "bloquear" la pantalla en portrait: si el navegador no soporta
+           screen.orientation.lock() (p.ej. Safari fuera de una PWA instalada), esto rota
+           visualmente el contenido de vuelta a portrait aunque el teléfono esté en landscape. */
+        @media screen and (orientation: landscape) {
+            html.forzar-portrait {
+                transform: rotate(-90deg);
+                transform-origin: left top;
+                width: 100vh;
+                height: 100vw;
+                position: absolute;
+                top: 100%;
+                left: 0;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div id="ui-overlay">
+        <div id="header">Esperando Ruta...</div>
+        <div id="arrow-container"><div id="arrow">⬆️</div></div>
+        <div id="status">Conectado al servidor</div>
+    </div>
+
+    <div id="start-overlay">
+        <div>📳 Tocá la pantalla para activar<br>la vibración y fijar la orientación</div>
+        <button id="btn-start">Empezar</button>
+    </div>
+
+    <!-- Librerías de Three.js y Socket.io -->
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <script>
+        const socket = io();
+        const header = document.getElementById('header');
+        const arrow = document.getElementById('arrow');
+        const status = document.getElementById('status');
+
+        // ------------------------------------------------------------------
+        // BLOQUEO DE ORIENTACIÓN: intenta forzar portrait de forma nativa; si el
+        // navegador no lo permite (requiere pantalla completa en varios navegadores,
+        // y Safari/iOS no lo soporta fuera de una PWA), cae al truco CSS de arriba.
+        // ------------------------------------------------------------------
+        let bloqueoNativoOk = false;
+        function intentarBloquearOrientacion() {
+            if (screen.orientation && screen.orientation.lock) {
+                screen.orientation.lock('portrait')
+                    .then(() => { bloqueoNativoOk = true; })
+                    .catch(() => {
+                        bloqueoNativoOk = false;
+                        document.documentElement.classList.add('forzar-portrait');
+                    });
+            } else {
+                document.documentElement.classList.add('forzar-portrait');
+            }
+        }
+        window.addEventListener('orientationchange', intentarBloquearOrientacion);
+
+        // Se activa recién con el botón "Empezar" (ver más abajo), porque necesita un
+        // gesto real del usuario: sin esto, tanto el bloqueo de orientación como la
+        // vibración quedan silenciosamente deshabilitados por el navegador.
+        function activarExperiencia() {
+            const el = document.documentElement;
+            const pedirFullscreen = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen;
+            const promesaFS = pedirFullscreen ? pedirFullscreen.call(el).catch(() => {}) : Promise.resolve();
+            promesaFS.then(intentarBloquearOrientacion).catch(intentarBloquearOrientacion);
+
+            // Vibración de prueba DENTRO del gesto de click: esto es lo que "desbloquea"
+            // el permiso del navegador para que las próximas vibraciones (disparadas por
+            // eventos de socket, que NO son un gesto del usuario) funcionen de verdad.
+            if (navigator.vibrate) navigator.vibrate(40);
+
+            document.getElementById('start-overlay').style.display = 'none';
+        }
+        document.getElementById('btn-start').addEventListener('click', activarExperiencia);
+
+        // ------------------------------------------------------------------
+        // COLA DE VIBRACIÓN: llamar a navigator.vibrate() mientras otra vibración
+        // está en curso CANCELA la anterior y arranca la nueva de cero. Como pueden
+        // llegar varias alertas casi al mismo tiempo (giros, escaleras/ascensor, llegada),
+        // se pisaban entre sí y por eso a veces "no vibraba".
+        // Ahora se encolan y se reproducen una por una (excepto el choque, que usa
+        // vibrarInmediato() más abajo y se salta la cola a propósito).
+        // ------------------------------------------------------------------
+        let colaVibracion = [];
+        let vibrando = false;
+
+        function duracionPatron(patron) {
+            if (typeof patron === 'number') return patron;
+            return patron.reduce((a, b) => a + b, 0);
+        }
+
+        function procesarColaVibracion() {
+            if (vibrando || colaVibracion.length === 0) return;
+            vibrando = true;
+            const patron = colaVibracion.shift();
+            if (navigator.vibrate) navigator.vibrate(patron);
+            setTimeout(() => {
+                vibrando = false;
+                procesarColaVibracion();
+            }, duracionPatron(patron) + 60); // pequeño margen para no solaparse
+        }
+
+        function vibrar(patron) {
+            // Nota: iOS Safari no soporta la Vibration API (navigator.vibrate no existe
+            // ahí), así que en iPhone nunca vibrará por más que el código esté bien;
+            // en Android/Chrome sí funciona.
+            colaVibracion.push(patron);
+            procesarColaVibracion();
+        }
+
+        // Vibración INMEDIATA (sin cola): cancela cualquier vibración/cola pendiente y dispara
+        // un único pulso ya. Se usa para el choque contra pared: mientras el jugador se siga
+        // empujando contra la pared, el PC reenvía el evento cada ~450ms y esto genera un pulso
+        // fuerte tras otro; en cuanto el PC deja de mandar eventos (porque el jugador soltó las
+        // teclas), no llega nada más y la vibración simplemente para, sin nada encolado.
+        function vibrarInmediato(duracionMs) {
+            colaVibracion = [];
+            vibrando = false;
+            if (navigator.vibrate) navigator.vibrate(duracionMs);
+        }
+
+        // ------------------------------------------------------------------
+        // ESTADO DE DIRECCIÓN VIGENTE: lo último que el servidor indicó como
+        // "hacia dónde ir" (recto, doblar, llegada, o el aviso de en-ruta).
+        // Las alertas de choque/desvío son temporales: se muestran 2s y luego
+        // se vuelve a este estado, en vez de quedarse pegadas en pantalla.
+        // ------------------------------------------------------------------
+        let colorRutaActual = '#ffffff';
+        let estadoDireccion = {
+            mensaje: 'Conectado al servidor',
+            icono: '⬆️',
+            rotacion: 0,
+            color: '#ffffff'
+        };
+        let timeoutAlerta = null;
+
+        function pintarEstado(estado) {
+            status.classList.remove('alerta');
+            status.innerText = estado.mensaje;
+            arrow.innerText = estado.icono;
+            arrow.style.transform = `rotate(${estado.rotacion}deg)`;
+            arrow.style.color = estado.color;
+            aplicarEstadoAlModelo(estado); // sincroniza la flecha 3D y los LED laterales del dispositivo real
+        }
+
+        function actualizarDireccionVigente(estado) {
+            estadoDireccion = estado;
+            // Si hay una alerta temporal mostrándose, no la interrumpas: cuando
+            // termine su propio timeout, va a pintar este nuevo estado igual.
+            if (!timeoutAlerta) pintarEstado(estadoDireccion);
+        }
+
+        function mostrarAvisoTemporal(estado, duracionMs = 2000, urgente = false) {
+            if (timeoutAlerta) clearTimeout(timeoutAlerta);
+            status.classList.toggle('alerta', urgente);
+            pintarEstado(estado);
+            timeoutAlerta = setTimeout(() => {
+                timeoutAlerta = null;
+                status.classList.remove('alerta');
+                pintarEstado(estadoDireccion); // vuelve al mensaje/dirección vigente
+            }, duracionMs);
+        }
+
+        // Configuración 3D para renderizar el dispositivo GPS
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(50, window.innerWidth/window.innerHeight, 0.1, 100);
+        camera.position.set(0, 0, 6);
+        const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true }); // Fondo transparente
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        const light = new THREE.DirectionalLight(0xffffff, 1);
+        light.position.set(2, 5, 5);
+        scene.add(light);
+        const light2 = new THREE.DirectionalLight(0xffffff, 0.4);
+        light2.position.set(-3, -2, 4);
+        scene.add(light2);
+        scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+
+        // ------------------------------------------------------------------
+        // MODELO 3D REAL DEL DISPOSITIVO — réplica exacta construida con primitivas de
+        // Three.js (ya NO se carga un archivo .glb externo).
+        //
+        // Por qué: cargar el .glb por red (GLTFLoader + fetch) fallaba en el celular —
+        // depende de que el archivo esté publicado tal cual en la carpeta "public" del
+        // servidor Express, de que el navegador lo pueda pedir por HTTP sin cache/CORS
+        // raro, etc. Construyendo el modelo directamente con geometría de Three.js no
+        // hay ningún archivo que descargar ni que pueda fallar: aparece siempre, al
+        // toque, apenas carga la página.
+        //
+        // Las medidas, posiciones y colores de cada pieza (carcasa, pantalla, LEDs,
+        // flecha, línea de destino, botón de asistencia) están tomadas directamente de
+        // los bounding boxes y materiales reales de "prototipo-brazalete-exterior.glb"
+        // (los mismos que se usaban antes), escalados x40 y re-centrados en el origen
+        // igual que hacía el centrado automático de ese archivo. Las correas, orificios
+        // de ajuste y contactos magnéticos se dejan afuera a propósito, igual que antes:
+        // el pedido fue mostrar solo el dispositivo cuadrado.
+        // ------------------------------------------------------------------
+        let flechaGrupo = null;      // "Flecha - cuerpo" + "Flecha - punta" agrupadas para rotarlas juntas
+        let flechaMateriales = [];   // materiales de la flecha, para poder cambiarles el color
+        let ledIzq = null, ledDer = null; // "LED lateral izquierdo/derecho" = los intermitentes
+        let lineaDestino = null;     // se tiñe con el color de la ruta elegida
+        let modeloReal = null;
+        let tamanioModeloBase = new THREE.Vector3(1, 1, 1);
+        let estadoLeds = { izq: false, der: false, color: '#888888', parpadea: false };
+
+        // Colores fijos para cada tipo de indicación (independientes del color de ruta,
+        // así resaltan siempre igual sobre cualquier fondo)
+        const COLOR_GIRO = '#f1c40f';     // amarillo: "hay que doblar acá / escaleras / ascensor"
+        const COLOR_ALERTA = '#ff4d4d';   // rojo: desvío / choque
+        const COLOR_LLEGADA = '#2ecc71';  // verde: llegada
+
+        function crearModeloReal() {
+            const grupo = new THREE.Group();
+
+            // Materiales, con los mismos colores/valores de metalness-roughness que
+            // tenía "prototipo-brazalete-exterior.glb" en cada pieza.
+            const matCarcasa = new THREE.MeshStandardMaterial({ color: 0x297ab8, metalness: 0.05, roughness: 0.42 });   // "Carcasa azul sanitario"
+            const matPantalla = new THREE.MeshStandardMaterial({ color: 0x05090d, metalness: 0.1, roughness: 0.2 });    // "Pantalla informativa"
+            const matIndicadorL = new THREE.MeshStandardMaterial({ color: 0x2ef2bd, emissive: 0x2ef2bd, emissiveIntensity: 0.05, metalness: 0, roughness: 0.28 }); // "Indicador visual" (LED izq)
+            const matIndicadorR = new THREE.MeshStandardMaterial({ color: 0x2ef2bd, emissive: 0x2ef2bd, emissiveIntensity: 0.05, metalness: 0, roughness: 0.28 }); // (LED der, material propio para no compartir estado)
+            const matFlechaCuerpo = new THREE.MeshStandardMaterial({ color: 0x2ef2bd, emissive: 0x2ef2bd, emissiveIntensity: 0.05, metalness: 0, roughness: 0.28 });
+            const matFlechaPunta = new THREE.MeshStandardMaterial({ color: 0x2ef2bd, emissive: 0x2ef2bd, emissiveIntensity: 0.05, metalness: 0, roughness: 0.28 });
+            const matLinea = new THREE.MeshStandardMaterial({ color: 0x2ef2bd, emissive: 0x2ef2bd, emissiveIntensity: 0.05, metalness: 0, roughness: 0.28 });
+            const matBoton = new THREE.MeshStandardMaterial({ color: 0xf0faff, metalness: 0, roughness: 0.35 });        // "Símbolos"
+
+            // Carcasa sellada (cuerpo principal)
+            const carcasa = new THREE.Mesh(new THREE.BoxGeometry(1.8, 1.4, 0.48), matCarcasa);
+            carcasa.position.set(-0.038, 0, -0.0385);
+            grupo.add(carcasa);
+
+            // Pantalla no táctil
+            const pantalla = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.0, 0.048), matPantalla);
+            pantalla.position.set(-0.038, 0, 0.2335);
+            grupo.add(pantalla);
+
+            // LED lateral izquierdo / derecho (a los costados de la pantalla)
+            ledIzq = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.8, 0.024), matIndicadorL);
+            ledIzq.position.set(-0.722, 0, 0.2635);
+            ledIzq.name = 'LED lateral izquierdo';
+            grupo.add(ledIzq);
+
+            ledDer = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.8, 0.024), matIndicadorR);
+            ledDer.position.set(0.646, 0, 0.2635);
+            ledDer.name = 'LED lateral derecho';
+            grupo.add(ledDer);
+
+            // Flecha 3D = cuerpo (vara rectangular) + punta (triángulo), agrupadas para
+            // poder rotarlas juntas. En su pose original apunta hacia +X, igual que en
+            // el .glb (por eso el offset de 90° al aplicar la rotación, más abajo).
+            flechaGrupo = new THREE.Group();
+            grupo.add(flechaGrupo);
+
+            const cuerpoFlecha = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.16, 0.018), matFlechaCuerpo);
+            cuerpoFlecha.position.set(-0.158, 0.08, 0.2695);
+            cuerpoFlecha.name = 'Flecha - cuerpo';
+            flechaGrupo.add(cuerpoFlecha);
+
+            const puntaFlecha = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.28, 3), matFlechaPunta);
+            puntaFlecha.rotation.z = -Math.PI / 2;   // el cono apunta a +Y por defecto; lo giramos para que apunte a +X
+            puntaFlecha.rotation.x = Math.PI / 2;    // acuesta el triángulo para que quede plano, mirando a cámara
+            puntaFlecha.position.set(0.222, 0.08, 0.2695);
+            puntaFlecha.name = 'Flecha - punta';
+            flechaGrupo.add(puntaFlecha);
+
+            flechaMateriales = [matFlechaCuerpo, matFlechaPunta];
+
+            // Línea de destino (franja fina debajo de la flecha)
+            lineaDestino = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.056, 0.014), matLinea);
+            lineaDestino.position.set(-0.158, -0.28, 0.2683);
+            lineaDestino.name = 'Línea de destino';
+            grupo.add(lineaDestino);
+
+            // Botón de asistencia (sobresale del lado derecho de la carcasa)
+            const boton = new THREE.Mesh(new THREE.BoxGeometry(0.088, 0.36, 0.18), matBoton);
+            boton.position.set(0.894, -0.12, -0.0385);
+            grupo.add(boton);
+
+            return grupo;
+        }
+
+        modeloReal = crearModeloReal();
+        tamanioModeloBase.set(1.876, 1.4, 0.557); // tamaño real del conjunto (ancho x alto x profundidad), medido igual que antes vía Box3
+        scene.add(modeloReal);
+        ajustarEncuadreModelo();
+        document.getElementById('arrow-container').style.display = 'none'; // la flecha ahora la muestra el modelo real
+        aplicarEstadoAlModelo(estadoDireccion); // pinta el estado actual apenas está listo
+
+        // Encuadra el modelo real para que use la mayor parte posible de la pantalla sin
+        // recortarse: calcula cuánto entra tanto a lo alto como a lo ancho del frustum de la
+        // cámara y usa el factor más chico de los dos (el que manda es siempre el ancho en un
+        // celular en vertical, porque el dispositivo es más ancho que alto).
+        function ajustarEncuadreModelo() {
+            if (!modeloReal) return;
+            const distancia = camera.position.z; // el modelo queda centrado en z=0
+            const fovVertRad = THREE.MathUtils.degToRad(camera.fov);
+            const altoFrustum = 2 * distancia * Math.tan(fovVertRad / 2);
+            const anchoFrustum = altoFrustum * camera.aspect;
+
+            const MARGEN = 0.88; // deja ~12% de aire alrededor del dispositivo
+            const escalaPorAlto = (altoFrustum * MARGEN) / tamanioModeloBase.y;
+            const escalaPorAncho = (anchoFrustum * MARGEN) / tamanioModeloBase.x;
+            modeloReal.scale.setScalar(Math.min(escalaPorAlto, escalaPorAncho));
+        }
+
+        function aplicarColorEmisivo(material, colorHex, intensidad) {
+            if (!material) return;
+            material.color.set(colorHex);
+            if (material.emissive) material.emissive.set(colorHex);
+            material.emissiveIntensity = intensidad;
+        }
+
+        // Pinta la flecha 3D y decide qué intermitente(s) prender según el estado vigente
+        // (mismo estado que ya se usa para la flecha 2D de respaldo: mensaje/icono/rotación/color).
+        function aplicarEstadoAlModelo(estado) {
+            if (flechaGrupo) {
+                // El modelo trae la flecha apuntando hacia +X (a la derecha) en su pose original,
+                // por eso el offset de 90°: así "rotación 0" (recto) queda apuntando hacia arriba,
+                // igual que el emoji de respaldo.
+                flechaGrupo.rotation.z = Math.PI / 2 - THREE.MathUtils.degToRad(estado.rotacion);
+                flechaMateriales.forEach((m) => aplicarColorEmisivo(m, estado.color, 0.7));
+            }
+
+            // Intermitentes: se prende el lado hacia el que hay que doblar; ambos juntos para
+            // choque, llegada o "date la vuelta".
+            let izq = false, der = false, parpadea = false;
+            if (estado.rotacion === -90) { izq = true; parpadea = true; }
+            else if (estado.rotacion === 90) { der = true; parpadea = true; }
+            else if (estado.rotacion === 180 || estado.color === COLOR_ALERTA) { izq = true; der = true; parpadea = true; }
+            else if (estado.color === COLOR_LLEGADA) { izq = true; der = true; parpadea = false; }
+
+            estadoLeds = { izq, der, color: estado.color, parpadea };
+        }
+
+        // Anima el parpadeo de los LED laterales (se llama en cada frame del render loop)
+        function actualizarLeds() {
+            if (!ledIzq || !ledDer) return;
+            const brilloParpadeo = 0.2 + Math.abs(Math.sin(Date.now() / 220)) * 1.1;
+            const brilloFijo = 0.9;
+            const apagado = '#3a3a3a';
+
+            aplicarColorEmisivo(
+                ledIzq.material,
+                estadoLeds.izq ? estadoLeds.color : apagado,
+                estadoLeds.izq ? (estadoLeds.parpadea ? brilloParpadeo : brilloFijo) : 0.05
+            );
+            aplicarColorEmisivo(
+                ledDer.material,
+                estadoLeds.der ? estadoLeds.color : apagado,
+                estadoLeds.der ? (estadoLeds.parpadea ? brilloParpadeo : brilloFijo) : 0.05
+            );
+        }
+
+        // Escuchar eventos desde el PC
+        socket.on('gps_update', (data) => {
+            // 1. Configurar Ruta (Color de fondo = color de la ruta elegida en el tótem)
+            if (data.type === 'ruta') {
+                colorRutaActual = data.colorHex;
+                document.body.style.backgroundColor = data.colorHex;
+                header.innerText = `Ruta: ${data.nombre}`;
+                if (lineaDestino) aplicarColorEmisivo(lineaDestino.material, data.colorHex, 0.5); // tiñe la línea de destino del dispositivo real
+                actualizarDireccionVigente({
+                    mensaje: 'Ruta asignada. Seguí la flecha.',
+                    icono: '⬆️',
+                    rotacion: 0,
+                    color: colorRutaActual
+                });
+                vibrar(100); // Pequeño aviso de confirmación
+            }
+
+            // 2. Guía continua de la ruta: cambia la flecha (recto / izquierda / derecha /
+            // retroceder) según por dónde va el jugador respecto al tubo de color de la ruta
+            // elegida. Es puramente visual, SIN vibración (la vibración quedó reservada para
+            // los avisos de giro/escaleras/ascensor y el choque).
+            if (data.type === 'direccion') {
+                let icono = '⬆️', rotacion = 0, mensaje = 'Seguí derecho';
+                if (data.accion === 'izquierda') { rotacion = -90; mensaje = 'Doblá a la izquierda'; }
+                else if (data.accion === 'derecha') { rotacion = 90; mensaje = 'Doblá a la derecha'; }
+                else if (data.accion === 'retroceder') { icono = '↩️'; rotacion = 180; mensaje = 'Te pasaste: volvé hacia atrás'; }
+                actualizarDireccionVigente({ mensaje, icono, rotacion, color: colorRutaActual });
+            }
+
+            // 3. Alertas de Navegación (Vibraciones y Flechas)
+            if (data.type === 'alerta') {
+                if (data.accion === 'desvio') {
+                    // Choque/desvío: alerta TEMPORAL (2s) con flecha de advertencia y fondo rojo.
+                    // La vibración es un único pulso fuerte e INMEDIATO (sin cola): mientras el
+                    // jugador se siga empujando contra la pared el PC reenvía el evento seguido
+                    // y esto se siente como una vibración sostenida; en cuanto deja de avanzar,
+                    // el PC deja de mandar el evento y la vibración para sola.
+                    mostrarAvisoTemporal({
+                        mensaje: data.mensaje,
+                        icono: '⚠️',
+                        rotacion: 0,
+                        color: COLOR_ALERTA
+                    }, 2000, true);
+                    vibrarInmediato(250);
+                }
+                else if (data.accion === 'doblar_derecha') {
+                    mostrarAvisoTemporal({
+                        mensaje: data.mensaje,
+                        icono: '⬆️',
+                        rotacion: 90,
+                        color: COLOR_GIRO
+                    }, 2500, false);
+                    vibrar([100, 50, 100]);
+                }
+                else if (data.accion === 'doblar_izquierda') {
+                    mostrarAvisoTemporal({
+                        mensaje: data.mensaje,
+                        icono: '⬆️',
+                        rotacion: -90,
+                        color: COLOR_GIRO
+                    }, 2500, false);
+                    vibrar([100, 50, 100]);
+                }
+                else if (data.accion === 'subir_escaleras') {
+                    mostrarAvisoTemporal({
+                        mensaje: data.mensaje,
+                        icono: '🪜',
+                        rotacion: 0,
+                        color: COLOR_GIRO
+                    }, 2500, false);
+                    vibrar([150, 80, 150]);
+                }
+                else if (data.accion === 'usar_ascensor') {
+                    mostrarAvisoTemporal({
+                        mensaje: data.mensaje,
+                        icono: '🛗',
+                        rotacion: 0,
+                        color: COLOR_GIRO
+                    }, 2500, false);
+                    vibrar([150, 80, 150]);
+                }
+                else if (data.accion === 'llegada') {
+                    // Llegada: se pinta YA (cancelando cualquier aviso temporal que estuviera
+                    // pendiente, para que no lo tape ni lo retrase) y vibra saltándose la cola,
+                    // igual que el choque, así no depende de que no haya nada más vibrando.
+                    if (timeoutAlerta) { clearTimeout(timeoutAlerta); timeoutAlerta = null; }
+                    actualizarDireccionVigente({
+                        mensaje: data.mensaje,
+                        icono: '✅',
+                        rotacion: 0,
+                        color: COLOR_LLEGADA
+                    });
+                    vibrarInmediato([500, 200, 500, 200, 1000]);
+                }
+            }
+        });
+
+        function animate() {
+            requestAnimationFrame(animate);
+            actualizarLeds();
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            ajustarEncuadreModelo(); // recalcula el tamaño del dispositivo para la nueva pantalla
+        });
+    </script>
+</body>
+</html>
